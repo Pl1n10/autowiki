@@ -1,0 +1,54 @@
+# ============================================================
+# AutoWiki RAG — Caddyfile (Internal Proxy)
+# ============================================================
+#
+# Networking model:
+#   - Caddy runs INSIDE Docker, proxying between services
+#   - Cloudflare Tunnel handles external TLS termination
+#   - Tailscale runs on the HOST (not in Docker)
+#   - No ports need to be exposed to the public internet
+#
+# For local/Tailscale access: use http://<host-ip>:80
+# For external access: Cloudflare Tunnel → caddy:80
+#
+# If you want internal HTTPS (e.g. for Outline OIDC redirects),
+# uncomment the tls blocks below and switch to port 443.
+# ============================================================
+
+{
+	# No automatic HTTPS — Cloudflare Tunnel terminates TLS externally.
+	# For pure internal use, HTTP is sufficient and avoids cert complexity.
+	auto_https off
+}
+
+# Open WebUI — Chat Interface
+:80 {
+	# Route by Host header (set by Cloudflare Tunnel or /etc/hosts)
+	@chat host chat.{$DOMAIN:autowiki.lan}
+	handle @chat {
+		reverse_proxy openwebui:8080
+	}
+
+	# Outline Wiki
+	@wiki host wiki.{$DOMAIN:autowiki.lan}
+	handle @wiki {
+		reverse_proxy outline:3000
+	}
+
+	# Authentik — SSO
+	@auth host auth.{$DOMAIN:autowiki.lan}
+	handle @auth {
+		reverse_proxy authentik-server:9000
+	}
+
+	# AutoWiki Worker API
+	@api host api.{$DOMAIN:autowiki.lan}
+	handle @api {
+		reverse_proxy autowiki-worker:8000
+	}
+
+	# Fallback: 404 for unknown hosts
+	handle {
+		respond "Not Found" 404
+	}
+}

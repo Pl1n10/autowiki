@@ -1,0 +1,270 @@
+# ============================================================
+# AutoWiki RAG — Docker Compose (v2 — Patched)
+# ============================================================
+#
+# Networking model:
+#   - All services on internal Docker bridge network
+#   - Caddy is the only service with host port bindings
+#   - Cloudflare Tunnel connects to caddy:80 for external access
+#   - Tailscale runs on the HOST (not in Docker)
+#   - Ollama runs on a REMOTE node reachable via Tailscale
+#
+# Usage:
+#   Full stack: docker compose up -d
+#
+# Optional local Ollama (uncomment ollama service below if not using remote):
+#   docker compose --profile local-ollama up -d
+# ============================================================
+
+services:
+
+  # ========== Infrastructure ==========
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: autowiki-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${OUTLINE_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    # Only bind to localhost — not exposed to network
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autowiki
+
+  redis:
+    image: redis:7-alpine
+    container_name: autowiki-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    # No port binding — internal only
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autowiki
+
+  # ========== Reverse Proxy ==========
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: autowiki-caddy
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-autowiki.lan}
+    ports:
+      # Bind to all interfaces so Cloudflare Tunnel and Tailscale can reach it.
+      # Cloudflare Tunnel connects here. Tailscale access also via host IP.
+      - "80:80"
+      # Uncomment if you enable internal TLS in Caddyfile:
+      # - "443:443"
+    volumes:
+      - ./services/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - autowiki
+    depends_on:
+      - outline
+      - openwebui
+      - authentik-server
+      - autowiki-worker
+
+  # ========== Authentication ==========
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:2024.12
+    container_name: autowiki-authentik
+    restart: unless-stopped
+    command: server
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+      AUTHENTIK_REDIS__HOST: redis
+      AUTHENTIK_POSTGRESQL__HOST: ${POSTGRES_HOST}
+      AUTHENTIK_POSTGRESQL__USER: ${POSTGRES_USER}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${POSTGRES_PASSWORD}
+      AUTHENTIK_POSTGRESQL__NAME: ${AUTHENTIK_DB}
+      AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD}
+      AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL}
+    volumes:
+      - authentik_media:/media
+      - authentik_templates:/templates
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - autowiki
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:2024.12
+    container_name: autowiki-authentik-worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+      AUTHENTIK_REDIS__HOST: redis
+      AUTHENTIK_POSTGRESQL__HOST: ${POSTGRES_HOST}
+      AUTHENTIK_POSTGRESQL__USER: ${POSTGRES_USER}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${POSTGRES_PASSWORD}
+      AUTHENTIK_POSTGRESQL__NAME: ${AUTHENTIK_DB}
+    volumes:
+      - authentik_media:/media
+      - authentik_templates:/templates
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - autowiki
+
+  # ========== Outline Wiki ==========
+
+  outline:
+    image: docker.getoutline.com/outlinewiki/outline:0.81.1
+    container_name: autowiki-outline
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      SECRET_KEY: ${OUTLINE_SECRET_KEY}
+      UTILS_SECRET: ${OUTLINE_UTILS_SECRET}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${OUTLINE_DB}
+      REDIS_URL: ${REDIS_URL}
+      URL: ${OUTLINE_URL}
+      PORT: 3000
+      FILE_STORAGE: local
+      FILE_STORAGE_LOCAL_ROOT_DIR: /var/lib/outline/data
+      # OIDC via Authentik
+      OIDC_CLIENT_ID: ${OUTLINE_OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OUTLINE_OIDC_CLIENT_SECRET}
+      OIDC_AUTH_URI: ${OUTLINE_OIDC_AUTH_URI}
+      OIDC_TOKEN_URI: ${OUTLINE_OIDC_TOKEN_URI}
+      OIDC_USERINFO_URI: ${OUTLINE_OIDC_USERINFO_URI}
+      OIDC_DISPLAY_NAME: ${OUTLINE_OIDC_DISPLAY_NAME}
+      OIDC_SCOPES: openid profile email
+    volumes:
+      - outline_data:/var/lib/outline/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - autowiki
+
+  # ========== Open WebUI ==========
+
+  openwebui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: autowiki-openwebui
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${OPENWEBUI_DB}
+      OPENAI_API_BASE_URL: ${OPENAI_API_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      WEBUI_AUTH: "true"
+      ENABLE_RAG_WEB_SEARCH: "false"
+      # Point Open WebUI's Ollama to remote instance (via host network / Tailscale)
+      ENABLE_OLLAMA_API: "true"
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
+    volumes:
+      - openwebui_data:/app/backend/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Allow reaching Tailscale IPs via host network gateway
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - autowiki
+
+  # ========== Ollama (LOCAL — optional) ==========
+  # Uncomment if you want a local Ollama instead of remote Tailscale node.
+  # Start with: docker compose --profile local-ollama up -d
+  #
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: autowiki-ollama
+  #   restart: unless-stopped
+  #   profiles: ["local-ollama"]
+  #   volumes:
+  #     - ollama_data:/root/.ollama
+  #   networks:
+  #     - autowiki
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "curl -f http://localhost:11434/api/tags || exit 1"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 5
+
+  # ========== AutoWiki Worker (FastAPI) ==========
+
+  autowiki-worker:
+    build:
+      context: ./services/worker
+      dockerfile: Dockerfile
+    container_name: autowiki-worker
+    restart: unless-stopped
+    environment:
+      # Database
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${AUTOWIKI_DB}
+      DATABASE_URL_SYNC: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${AUTOWIKI_DB}
+      # Outline
+      OUTLINE_API_URL: http://outline:3000/api
+      OUTLINE_API_TOKEN: ${OUTLINE_API_TOKEN}
+      OUTLINE_PUBLIC_URL: ${OUTLINE_URL}
+      # LLM (OpenRouter)
+      OPENAI_API_BASE_URL: ${OPENAI_API_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      SUMMARIZATION_MODEL: ${SUMMARIZATION_MODEL}
+      # Embeddings (Ollama — local Docker or remote via Tailscale)
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS}
+      # Security
+      WORKER_SECRET: ${WORKER_SECRET}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Allow reaching Tailscale IPs (Ollama on remote node)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - autowiki
+
+# ========== Volumes ==========
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:
+  authentik_media:
+  authentik_templates:
+  outline_data:
+  openwebui_data:
+  # Uncomment if using local Ollama:
+  # ollama_data:
+
+# ========== Network ==========
+
+networks:
+  autowiki:
+    driver: bridge
