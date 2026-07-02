@@ -61,7 +61,7 @@ sed -i "0,/CHANGE_ME_run_openssl_rand_hex_32/s//$(openssl rand -hex 32)/" .env
 sed -i "0,/CHANGE_ME_run_openssl_rand_hex_32/s//$(openssl rand -hex 32)/" .env
 sed -i "s/CHANGE_ME_run_openssl_rand_hex_64/$(openssl rand -hex 64)/" .env
 sed -i "s/CHANGE_ME_shared_secret_for_worker_api/$(openssl rand -hex 32)/" .env
-sed -i "s/CHANGE_ME_webhook_token/$(openssl rand -hex 32)/" .env
+sed -i "s/CHANGE_ME_webhook_secret/$(openssl rand -hex 32)/" .env
 sed -i "s/CHANGE_ME_initial_admin_password/$(openssl rand -hex 16)/" .env
 
 # MANUAL edits required:
