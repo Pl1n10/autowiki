@@ -55,6 +55,24 @@ class OutlineClient:
         )
         return data.get("data", {})
 
+    async def update_document(
+        self,
+        document_id: str,
+        text: str,
+        title: Optional[str] = None,
+        append: bool = False,
+    ) -> dict:
+        """Update an existing document.
+
+        With append=True, `text` is appended to the document instead of
+        replacing it. Omitting `title` keeps the current title (and slug).
+        """
+        payload = {"id": document_id, "text": text, "append": append}
+        if title:
+            payload["title"] = title
+        data = await self._request("POST", "/documents.update", json=payload)
+        return data.get("data", {})
+
     async def list_collections(self) -> list:
         """List all collections."""
         data = await self._request("POST", "/collections.list", json={})
@@ -75,7 +93,12 @@ class OutlineClient:
         return data["data"]["id"]
 
     async def search_documents(self, query: str, limit: int = 10) -> list:
-        """Search documents in Outline."""
+        """Search documents in Outline.
+
+        Returns raw search items shaped {"ranking": ..., "context": ...,
+        "document": {...}} — NOT plain documents. Callers must unwrap
+        item["document"]. Results include the API token user's own drafts.
+        """
         data = await self._request(
             "POST",
             "/documents.search",

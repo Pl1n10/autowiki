@@ -1,8 +1,8 @@
 """
 title: Generate Wiki Page
-description: Convert the current conversation into a structured troubleshooting wiki page in Outline.
+description: Convert the current conversation into a structured troubleshooting wiki page in Outline. Updates the existing page if one already covers the topic.
 author: AutoWiki RAG
-version: 0.1.0
+version: 0.2.0
 """
 
 import json
@@ -85,6 +85,20 @@ class Tools:
             url = result.get("url", "")
             title = result.get("title", "Untitled")
             status = result.get("status", "unknown")
+            action = result.get("action", "created")
+
+            if action == "updated":
+                match_score = result.get("match_score")
+                similarity = f", similarity {match_score:.2f}" if match_score else ""
+                return (
+                    f"✅ **Wiki page updated!**\n\n"
+                    f"**Title:** {title}\n"
+                    f"**Status:** {status}\n"
+                    f"**URL:** [{title}]({url})\n\n"
+                    f"An existing page on this topic was found in the "
+                    f"**{self.valves.collection_name}** collection{similarity}, so the new "
+                    f"knowledge was merged into it instead of creating a duplicate."
+                )
 
             return (
                 f"✅ **Wiki page created!**\n\n"

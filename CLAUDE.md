@@ -1,7 +1,7 @@
 # CLAUDE.md — AutoWiki RAG
 
 > Project context for AI assistants (Claude Code, Claude Desktop, Cursor, etc.)
-> Last updated: 2025-02
+> Last updated: 2026-07
 
 ## What This Project Is
 
@@ -57,7 +57,7 @@ openwebui-functions/      # Installed manually in Open WebUI admin
 
 scripts/
   init-databases.sql      # Creates all DBs + pgvector/pgcrypto extensions + schema
-  migrate-v0.2.sql        # Idempotent migration for existing v0.1 databases
+  migrate-v2.sql          # Idempotent migration for existing v0.1 databases
   backup.sh               # pg_dump all DBs + Outline files → /data/backups/
 ```
 
@@ -97,7 +97,7 @@ All on the worker service (`autowiki-worker:8000`):
 |----------|------|-------------|
 | `GET /api/health` | None | Returns status + timestamp |
 | `GET /api/stats` | None | Chunk count, document count, recent jobs |
-| `POST /api/generate-wiki` | WORKER_SECRET | Takes conversation text, calls LLM, creates Outline page |
+| `POST /api/generate-wiki` | WORKER_SECRET | Takes conversation text, calls LLM, creates Outline page — or merges into an existing page on the same topic (v0.3 create-or-update) |
 | `POST /api/webhook/outline` | WEBHOOK_SECRET | Receives Outline webhooks, triggers background indexing |
 | `POST /api/retrieve` | WORKER_SECRET | Embeds query, searches pgvector, returns chunks + citations |
 | `POST /api/reindex` | WORKER_SECRET | Reindexes all Outline documents (background task) |
@@ -133,7 +133,7 @@ Edit `services/worker/chunking.py`. The `chunk_size` (tokens) and `chunk_overlap
 Create a `.py` file in `openwebui-functions/`. Follow the existing patterns — `Tools` class for callable tools, `Filter` class for request/response interception. Paste into Open WebUI Admin → Functions. Both use Valves for config (worker URL, secrets).
 
 ### Run database migrations
-For schema changes: write an idempotent SQL migration in `scripts/` (see `migrate-v0.2.sql` as example). Apply with: `docker exec -i autowiki-postgres psql -U autowiki_admin -d autowiki < scripts/migrate-vX.X.sql`.
+For schema changes: write an idempotent SQL migration in `scripts/` (see `migrate-v2.sql` as example). Apply with: `docker exec -i autowiki-postgres psql -U autowiki_admin -d autowiki < scripts/migrate-vX.X.sql`.
 
 ### Full reindex
 The worker has no host port — use `docker exec`:
@@ -174,17 +174,22 @@ All in `.env`. The critical ones:
 | `SUMMARIZATION_MODEL` | Worker | OpenRouter model ID for wiki generation |
 | `EMBEDDING_MODEL` | Worker | Must match what's pulled on Ollama node |
 | `EMBEDDING_DIMENSIONS` | Worker | Locked to 768. Do not change. |
+| `REINDEX_INTERVAL_HOURS` | Worker | Scheduled full reindex interval (0 = disabled, safety net for missed webhooks) |
+| `WIKI_UPDATE_ENABLED` | Worker | Create-or-update on wiki generation (false = always create, v0.2 behavior) |
+| `WIKI_MATCH_THRESHOLD` | Worker | Min cosine similarity to merge into an existing page (default 0.80) |
+| `WIKI_MERGE_MAX_CHARS` | Worker | Existing pages larger than this get append mode instead of LLM merge |
 
 ## Version History
 
-- **v0.2** (current): Networking refactor (Cloudflare Tunnel + Tailscale), pgcrypto fix, dimension locking, webhook auth, Ollama retry logic, Caddy simplification, chunk dedup constraint, mutable default fix
+- **v0.3** (current): Scheduled reindex safety net (advisory-locked, paginated), create-or-update wiki generation (semantic + title match, LLM merge with append/create fallbacks), proactive save suggestion in RAG filter, `.env.example`, SQLAlchemy reserved-`metadata` attribute fix
+- **v0.2**: Networking refactor (Cloudflare Tunnel + Tailscale), pgcrypto fix, dimension locking, webhook auth, Ollama retry logic, Caddy simplification, chunk dedup constraint, mutable default fix
 - **v0.1**: Initial implementation — full stack with local Ollama, self-signed TLS via Caddy
 
 ## Known Limitations
 
 - Open WebUI doesn't have OIDC integration yet — login is separate from Authentik
 - The webhook endpoint is Docker-internal only; external exposure needs Cloudflare Tunnel route
-- No scheduled reindex — relies entirely on webhooks (if a webhook is missed, run manual reindex)
+- Scheduled reindex is disabled by default (`REINDEX_INTERVAL_HOURS=0`) — enable it as a safety net for missed webhooks
 - Single-user designed; multi-user would need per-user embedding namespaces
 - Open WebUI functions must be pasted manually (no automated deployment)
 

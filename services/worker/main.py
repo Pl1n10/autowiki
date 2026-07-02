@@ -9,6 +9,7 @@ Endpoints:
   GET  /api/stats            — Indexing statistics
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -33,6 +34,24 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+async def periodic_reindex():
+    """Scheduled full reindex — safety net for missed Outline webhooks.
+
+    Sleeps first so restarts don't trigger a reindex storm. Both uvicorn
+    worker processes run this loop; the advisory lock in reindex_all()
+    makes the loser a no-op. A failed cycle is logged and the loop continues.
+    """
+    interval_seconds = settings.reindex_interval_hours * 3600
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            indexer = DocumentIndexer()
+            result = await indexer.reindex_all(trigger="scheduled")
+            logger.info(f"Scheduled reindex finished: {result}")
+        except Exception as e:
+            logger.error(f"Scheduled reindex failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: validate config and ensure embedding model is pulled."""
@@ -52,14 +71,29 @@ async def lifespan(app: FastAPI):
         logger.info("Embedding model ready")
     except Exception as e:
         logger.warning(f"Could not pre-pull embedding model: {e} (will retry on first use)")
+
+    reindex_task = None
+    if settings.reindex_interval_hours > 0:
+        logger.info(f"Scheduled reindex enabled: every {settings.reindex_interval_hours}h")
+        reindex_task = asyncio.create_task(periodic_reindex())
+    else:
+        logger.info("Scheduled reindex disabled (REINDEX_INTERVAL_HOURS=0)")
+
     yield
+
+    if reindex_task:
+        reindex_task.cancel()
+        try:
+            await reindex_task
+        except asyncio.CancelledError:
+            pass
     logger.info("AutoWiki Worker shutting down")
 
 
 app = FastAPI(
     title="AutoWiki Worker",
     description="Backend service for AutoWiki RAG system",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -112,6 +146,9 @@ class GenerateWikiResponse(BaseModel):
     title: str
     document_id: str
     status: str
+    action: str = "created"  # "created" | "updated"
+    match_score: Optional[float] = None
+    merge_mode: Optional[str] = None  # "llm" | "append" when action == "updated"
 
 
 class RetrieveRequest(BaseModel):

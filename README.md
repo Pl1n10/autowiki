@@ -108,7 +108,7 @@ autowiki-rag/
 │
 ├── scripts/
 │   ├── init-databases.sql          # PostgreSQL init (pgvector + pgcrypto + schema)
-│   ├── migrate-v0.2.sql           # Migration for existing v0.1 databases
+│   ├── migrate-v2.sql             # Migration for existing v0.1 databases
 │   └── backup.sh                   # Scheduled pg_dump + file backup
 │
 └── docs/
@@ -143,7 +143,7 @@ All services run from a single compose file. Features activate progressively:
 |--------|------|------|---------|
 | `GET` | `/api/health` | None | Health check |
 | `GET` | `/api/stats` | None | Indexing statistics |
-| `POST` | `/api/generate-wiki` | `WORKER_SECRET` | Generate wiki page from conversation |
+| `POST` | `/api/generate-wiki` | `WORKER_SECRET` | Generate wiki page from conversation (updates existing page on topic match) |
 | `POST` | `/api/webhook/outline` | `WEBHOOK_SECRET` | Receive Outline edit webhooks |
 | `POST` | `/api/retrieve` | `WORKER_SECRET` | RAG query with citations |
 | `POST` | `/api/reindex` | `WORKER_SECRET` | Full reindex of all documents |
@@ -163,10 +163,10 @@ Embeddings can always be rebuilt from source documents via `/api/reindex`.
 ## Roadmap
 
 - [ ] Open WebUI OIDC integration with Authentik (unified SSO)
-- [ ] Periodic scheduled reindex as safety net
+- [x] Periodic scheduled reindex as safety net (v0.3, `REINDEX_INTERVAL_HOURS`)
 - [ ] Chat transcript indexing (Open WebUI conversations → searchable)
 - [ ] Multi-collection RAG scoping (per-project knowledge bases)
-- [ ] Semantic duplicate detection across wiki pages
+- [x] Semantic duplicate detection across wiki pages (v0.3, create-or-update on generation; no dedup of pre-existing duplicates yet)
 - [ ] MCP server for Claude Code / Claude Desktop integration
 - [ ] Prometheus metrics + Grafana dashboard
 - [ ] GitOps: wiki pages synced to a git repository

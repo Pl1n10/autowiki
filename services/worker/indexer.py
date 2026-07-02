@@ -12,11 +12,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from database import DocumentChunk, IndexingLog, async_session
+from database import DocumentChunk, IndexingLog, async_session, engine
 from outline_client import OutlineClient
 from chunking import chunk_document, Chunk
 from embeddings import EmbeddingService
@@ -25,6 +25,16 @@ logger = logging.getLogger(__name__)
 
 # Batch size for embedding calls (avoid OOM on large docs)
 EMBEDDING_BATCH_SIZE = 32
+
+# Page size for listing documents during full reindex
+REINDEX_PAGE_SIZE = 100
+
+# Advisory lock key: uvicorn runs 2 worker processes, and a manual reindex
+# can race the scheduled one — an in-process lock is not enough.
+REINDEX_LOCK_KEY = "autowiki:reindex_all"
+
+# Synthetic document_id for aggregate reindex entries in indexing_log
+REINDEX_LOG_DOCUMENT_ID = "__reindex_all__"
 
 
 class DocumentIndexer:
@@ -186,7 +196,7 @@ class DocumentIndexer:
                     content_hash=chunk.content_hash,
                     doc_version=version,
                     embedding=embedding,
-                    metadata={
+                    metadata_={
                         "token_count": chunk.token_count,
                         "heading": chunk.heading,
                     },
@@ -261,21 +271,90 @@ class DocumentIndexer:
             .values(doc_version=new_version, updated_at=datetime.now(timezone.utc))
         )
 
-    async def reindex_all(self) -> dict:
-        """Reindex all documents from Outline. Useful for initial setup."""
-        logger.info("Starting full reindex of all Outline documents...")
-        documents = await self.outline.list_documents(limit=100)
-        results = {"total": 0, "success": 0, "failed": 0}
+    async def reindex_all(self, trigger: str = "manual") -> dict:
+        """Reindex all documents from Outline. Useful for initial setup.
 
-        for doc in documents:
-            results["total"] += 1
+        Guarded by a session-scoped Postgres advisory lock so overlapping
+        runs (scheduled vs manual, or the two uvicorn worker processes)
+        skip instead of double-indexing. The lock must be acquired and
+        released on the same held connection.
+        """
+        async with engine.connect() as conn:
+            got = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(hashtext(:key)::bigint)"),
+                    {"key": REINDEX_LOCK_KEY},
+                )
+            ).scalar()
+            if not got:
+                logger.info("Reindex already running elsewhere, skipping")
+                return {"status": "skipped_already_running"}
             try:
-                await self.index_document(doc["id"], event_type="reindex")
-                results["success"] += 1
-                logger.info(f"Reindexed: {doc.get('title', doc['id'])}")
-            except Exception as e:
-                results["failed"] += 1
-                logger.error(f"Failed to reindex {doc['id']}: {e}")
+                return await self._do_reindex_all(trigger)
+            finally:
+                await conn.execute(
+                    text("SELECT pg_advisory_unlock(hashtext(:key)::bigint)"),
+                    {"key": REINDEX_LOCK_KEY},
+                )
+
+    async def _do_reindex_all(self, trigger: str) -> dict:
+        """Paginate through all Outline documents and reindex each one."""
+        logger.info(f"Starting full reindex of all Outline documents (trigger={trigger})...")
+
+        # Aggregate log entry so scheduled runs show up in /api/stats
+        async with async_session() as session:
+            agg_log = IndexingLog(
+                document_id=REINDEX_LOG_DOCUMENT_ID,
+                event_type=trigger,
+                status="processing",
+                started_at=datetime.now(timezone.utc),
+            )
+            session.add(agg_log)
+            await session.commit()
+            agg_log_id = agg_log.id
+
+        results = {"total": 0, "success": 0, "failed": 0}
+        chunks_created = 0
+        chunks_deleted = 0
+        error_message = None
+
+        try:
+            offset = 0
+            while True:
+                documents = await self.outline.list_documents(
+                    offset=offset, limit=REINDEX_PAGE_SIZE
+                )
+                if not documents:
+                    break
+                for doc in documents:
+                    results["total"] += 1
+                    try:
+                        r = await self.index_document(doc["id"], event_type="reindex")
+                        chunks_created += r.get("chunks_created", 0)
+                        chunks_deleted += r.get("chunks_deleted", 0)
+                        results["success"] += 1
+                        logger.info(f"Reindexed: {doc.get('title', doc['id'])}")
+                    except Exception as e:
+                        results["failed"] += 1
+                        logger.error(f"Failed to reindex {doc['id']}: {e}")
+                if len(documents) < REINDEX_PAGE_SIZE:
+                    break
+                offset += REINDEX_PAGE_SIZE
+            status = "done" if results["failed"] == 0 else "partial"
+        except Exception as e:
+            status = "error"
+            error_message = str(e)[:1000]
+            logger.error(f"Full reindex aborted: {e}")
+
+        async with async_session() as session:
+            agg_log = await session.get(IndexingLog, agg_log_id)
+            if agg_log:
+                agg_log.status = status
+                agg_log.chunks_created = chunks_created
+                agg_log.chunks_deleted = chunks_deleted
+                agg_log.error_message = error_message
+                agg_log.completed_at = datetime.now(timezone.utc)
+                await session.commit()
 
         logger.info(f"Reindex complete: {results}")
-        return results
+        return {**results, "status": status}

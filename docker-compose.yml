@@ -240,6 +240,12 @@ services:
       # Security
       WORKER_SECRET: ${WORKER_SECRET}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+      # Scheduled reindex (v0.3) — 0 = disabled
+      REINDEX_INTERVAL_HOURS: ${REINDEX_INTERVAL_HOURS:-0}
+      # Create-or-update wiki generation (v0.3)
+      WIKI_UPDATE_ENABLED: ${WIKI_UPDATE_ENABLED:-true}
+      WIKI_MATCH_THRESHOLD: ${WIKI_MATCH_THRESHOLD:-0.80}
+      WIKI_MERGE_MAX_CHARS: ${WIKI_MERGE_MAX_CHARS:-60000}
     depends_on:
       postgres:
         condition: service_healthy
