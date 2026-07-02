@@ -50,7 +50,9 @@ class DocumentChunk(Base):
     # IMPORTANT: default=dict (callable), NOT default={} (shared mutable object).
     # Using default={} means all rows share the same dict instance in memory,
     # causing cross-row mutation bugs.
-    metadata = Column(JSONB, default=dict)
+    # Attribute is named metadata_ because "metadata" is reserved by SQLAlchemy
+    # Declarative; the DB column is still named "metadata".
+    metadata_ = Column("metadata", JSONB, default=dict)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
                         onupdate=lambda: datetime.now(timezone.utc))
