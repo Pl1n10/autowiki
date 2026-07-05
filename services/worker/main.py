@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="AutoWiki Worker",
     description="Backend service for AutoWiki RAG system",
-    version="0.3.0",
+    version="0.3.1",
     lifespan=lifespan,
 )
 

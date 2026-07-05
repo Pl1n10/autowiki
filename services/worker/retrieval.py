@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RetrievalResult:
     chunk_text: str
+    document_id: str
     document_title: str
     document_url: str
     heading: str
@@ -80,6 +81,7 @@ class RetrievalService:
             sql = text("""
                 SELECT
                     chunk_text,
+                    document_id,
                     document_title,
                     document_url,
                     heading,
@@ -115,6 +117,7 @@ class RetrievalService:
                 results.append(
                     RetrievalResult(
                         chunk_text=row.chunk_text,
+                        document_id=row.document_id,
                         document_title=row.document_title,
                         document_url=row.document_url,
                         heading=row.heading or "",

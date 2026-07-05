@@ -181,7 +181,8 @@ All in `.env`. The critical ones:
 
 ## Version History
 
-- **v0.3** (current): Scheduled reindex safety net (advisory-locked, paginated), create-or-update wiki generation (semantic + title match, LLM merge with append/create fallbacks), proactive save suggestion in RAG filter, `.env.example`, SQLAlchemy reserved-`metadata` attribute fix
+- **v0.3.1** (current): Post-review hardening — stale-match 404 falls back to create, title-match containment guard, skipped reindex visible in stats, structural merge sanity check, stateless save-suggestion dedup, semantic match reuses RetrievalService (HNSW-friendly), collections cache
+- **v0.3**: Scheduled reindex safety net (advisory-locked, paginated), create-or-update wiki generation (semantic + title match, LLM merge with append/create fallbacks), proactive save suggestion in RAG filter, `.env.example`, SQLAlchemy reserved-`metadata` attribute fix
 - **v0.2**: Networking refactor (Cloudflare Tunnel + Tailscale), pgcrypto fix, dimension locking, webhook auth, Ollama retry logic, Caddy simplification, chunk dedup constraint, mutable default fix
 - **v0.1**: Initial implementation — full stack with local Ollama, self-signed TLS via Caddy
 
@@ -190,6 +191,7 @@ All in `.env`. The critical ones:
 - Open WebUI doesn't have OIDC integration yet — login is separate from Authentik
 - The webhook endpoint is Docker-internal only; external exposure needs Cloudflare Tunnel route
 - Scheduled reindex is disabled by default (`REINDEX_INTERVAL_HOURS=0`) — enable it as a safety net for missed webhooks
+- LLM merge (create-or-update) is guarded by structural checks but can still occasionally degrade a page — Outline's revision history allows recovery
 - Single-user designed; multi-user would need per-user embedding namespaces
 - Open WebUI functions must be pasted manually (no automated deployment)
 

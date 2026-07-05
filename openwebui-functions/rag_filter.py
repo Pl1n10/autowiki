@@ -21,6 +21,22 @@ RESOLVED_RE = re.compile(
     r"risolto|funziona|perfetto|grazie|thanks)\b"
 )
 
+SUGGESTION_TEXT = (
+    "\n\n---\n*This looks like a solved troubleshooting session — "
+    'consider saving it with the "Generate Wiki Page" tool.*'
+)
+# Distinctive substring used to detect a hint already present in the chat
+SUGGESTION_MARKER = 'consider saving it with the "Generate Wiki Page" tool'
+
+
+def _extract_text(content) -> str:
+    """Flatten Open WebUI message content (plain string or multi-part list)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+    return ""
+
 
 class Filter:
     """Open WebUI Filter: RAG retrieval from AutoWiki knowledge base.
@@ -67,8 +83,6 @@ class Filter:
 
     def __init__(self):
         self.valves = self.Valves()
-        # Chats already nudged (in-process; reset on restart is fine)
-        self._suggested: set = set()
 
     async def inlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
         """Pre-process: intercept user message and inject RAG context.
@@ -87,11 +101,7 @@ class Filter:
         if last_message.get("role") != "user":
             return body
 
-        query = last_message.get("content", "")
-        if isinstance(query, list):
-            # Multi-part message, extract text
-            text_parts = [p.get("text", "") for p in query if p.get("type") == "text"]
-            query = " ".join(text_parts)
+        query = _extract_text(last_message.get("content", ""))
 
         # Skip short queries (greetings, etc.)
         if len(query.strip()) < self.valves.min_query_length:
@@ -136,8 +146,9 @@ class Filter:
         """Post-process: suggest saving solved troubleshooting sessions.
 
         Fires when the conversation is long enough, contains a problem
-        marker, and the latest user message signals resolution. One hint
-        per chat, appended to the assistant's reply.
+        marker, and the latest user message signals resolution. Anti-nag
+        is stateless: if the hint already appears anywhere in the chat
+        history, don't repeat it — survives restarts and multiple workers.
         """
         if not self.valves.suggest_wiki_save:
             return body
@@ -146,47 +157,27 @@ class Filter:
         if len(messages) < self.valves.suggest_min_messages:
             return body
 
-        chat_id = body.get("chat_id")
-        if chat_id:
-            if chat_id in self._suggested:
-                return body
-        elif len(messages) > self.valves.suggest_min_messages + 1:
-            # No chat_id to dedup on: only fire in the round where the
-            # threshold is first crossed, so the hint doesn't repeat.
+        last_assistant = messages[-1] if messages[-1].get("role") == "assistant" else None
+        if last_assistant is None or not isinstance(last_assistant.get("content"), str):
             return body
 
-        last_assistant = messages[-1] if messages and messages[-1].get("role") == "assistant" else None
-        if last_assistant is None or not isinstance(last_assistant.get("content"), str):
+        if any(SUGGESTION_MARKER in _extract_text(m.get("content", "")) for m in messages):
             return body
 
         last_user_text = ""
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    content = " ".join(
-                        p.get("text", "") for p in content if p.get("type") == "text"
-                    )
-                last_user_text = content
+                last_user_text = _extract_text(msg.get("content", ""))
                 break
 
         if not RESOLVED_RE.search(last_user_text):
             return body
 
-        earlier_text = " ".join(
-            m.get("content", "") for m in messages[:-2]
-            if isinstance(m.get("content"), str)
-        )
+        earlier_text = " ".join(_extract_text(m.get("content", "")) for m in messages[:-2])
         if not PROBLEM_RE.search(earlier_text):
             return body
 
-        last_assistant["content"] += (
-            "\n\n---\n*This looks like a solved troubleshooting session — "
-            'consider saving it with the "Generate Wiki Page" tool.*'
-        )
-        if chat_id:
-            self._suggested.add(chat_id)
-
+        last_assistant["content"] += SUGGESTION_TEXT
         return body
 
     async def _retrieve_context(self, query: str) -> tuple[str, list[dict]]:

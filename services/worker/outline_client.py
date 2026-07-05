@@ -18,6 +18,9 @@ class OutlineClient:
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
         }
+        # Per-instance cache: a full reindex shares one client and would
+        # otherwise hit /collections.list once per document.
+        self._collections_cache: Optional[list] = None
 
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -74,9 +77,11 @@ class OutlineClient:
         return data.get("data", {})
 
     async def list_collections(self) -> list:
-        """List all collections."""
-        data = await self._request("POST", "/collections.list", json={})
-        return data.get("data", [])
+        """List all collections (cached per client instance)."""
+        if self._collections_cache is None:
+            data = await self._request("POST", "/collections.list", json={})
+            self._collections_cache = data.get("data", [])
+        return self._collections_cache
 
     async def get_or_create_collection(self, name: str = "AutoWiki") -> str:
         """Get collection ID by name, or create it."""
@@ -84,12 +89,13 @@ class OutlineClient:
         for c in collections:
             if c["name"] == name:
                 return c["id"]
-        # Create it
+        # Create it (and invalidate the cache, which is now stale)
         data = await self._request(
             "POST",
             "/collections.create",
             json={"name": name, "description": "Auto-generated troubleshooting docs"},
         )
+        self._collections_cache = None
         return data["data"]["id"]
 
     async def search_documents(self, query: str, limit: int = 10) -> list:

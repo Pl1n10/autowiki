@@ -288,6 +288,20 @@ class DocumentIndexer:
             ).scalar()
             if not got:
                 logger.info("Reindex already running elsewhere, skipping")
+                # Make the skip visible in /api/stats — a manual reindex
+                # swallowed by the lock must not look like a started run.
+                now = datetime.now(timezone.utc)
+                async with async_session() as session:
+                    session.add(
+                        IndexingLog(
+                            document_id=REINDEX_LOG_DOCUMENT_ID,
+                            event_type=trigger,
+                            status="skipped",
+                            started_at=now,
+                            completed_at=now,
+                        )
+                    )
+                    await session.commit()
                 return {"status": "skipped_already_running"}
             try:
                 return await self._do_reindex_all(trigger)

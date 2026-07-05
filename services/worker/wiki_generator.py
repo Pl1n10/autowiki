@@ -11,12 +11,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from openai import AsyncOpenAI
-from sqlalchemy import text as sql_text
 
 from config import get_settings
-from database import async_session
-from embeddings import EmbeddingService
 from outline_client import OutlineClient
+from retrieval import RetrievalService
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -105,23 +103,46 @@ Produce ONE merged page following these rules:
 {new}
 """
 
-# SQL for semantic duplicate detection: best chunk similarity per document,
-# restricted to the target collection so we never merge across collections.
-_MATCH_SQL = sql_text("""
-    SELECT
-        document_id,
-        document_title,
-        MAX(1 - (embedding <=> :embedding::vector)) AS best_score
-    FROM document_chunks
-    WHERE collection_name = :collection
-    GROUP BY document_id, document_title
-    ORDER BY best_score DESC
-    LIMIT 3
-""")
-
-
 def _normalize_title(title: str) -> str:
     return " ".join(title.casefold().split())
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _titles_match(a: str, b: str) -> bool:
+    """Normalized title equality, or containment when the shorter title is
+    specific enough (>= 4 words) — 'database' must not capture
+    'database migration fails'."""
+    norm_a, norm_b = _normalize_title(a), _normalize_title(b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    if norm_a in norm_b or norm_b in norm_a:
+        shorter = min(norm_a, norm_b, key=len)
+        return len(shorter.split()) >= 4
+    return False
+
+
+def _merge_is_sane(merged: str, existing_text: str) -> bool:
+    """Structural guard against a truncated/refused merge wiping the page:
+    the merged doc must still be a wiki page (leading H1) and keep at least
+    half of the existing section headings. Length is only a secondary net."""
+    merged = merged.strip()
+    if not merged.startswith("# "):
+        return False
+    existing_headings = [
+        line.strip() for line in existing_text.split("\n") if line.startswith("## ")
+    ]
+    if existing_headings:
+        kept = sum(1 for h in set(existing_headings) if h in merged)
+        if kept < len(set(existing_headings)) / 2:
+            return False
+    if len(merged) < 0.3 * len(existing_text):
+        return False
+    return True
 
 
 def _strip_h1(markdown: str) -> str:
@@ -150,48 +171,40 @@ async def _find_existing_page(
     creates a duplicate (recoverable) instead of merging into the wrong
     page (destructive).
     """
-    # Primary: semantic match against indexed chunks
+    # Primary: semantic match against indexed chunks. Reuses the retrieval
+    # service (ANN-friendly ORDER BY <=> LIMIT under the hood) with the
+    # match threshold as score floor — any hit is already a confident match.
     try:
-        embedder = EmbeddingService()
-        embedding = await embedder.embed_query(f"{title}\n\n{wiki_content[:1500]}")
-        async with async_session() as session:
-            result = await session.execute(
-                _MATCH_SQL,
-                {"embedding": str(embedding), "collection": collection_name},
-            )
-            rows = result.fetchall()
-        if rows:
-            best = rows[0]
+        retriever = RetrievalService()
+        results = await retriever.retrieve(
+            query=f"{title}\n\n{wiki_content[:1500]}",
+            top_k=5,
+            score_threshold=settings.wiki_match_threshold,
+            collection_filter=collection_name,
+        )
+        if results:
+            best = results[0]
             logger.info(
-                f"Best semantic match: '{best.document_title}' "
-                f"(score={best.best_score:.3f}, threshold={settings.wiki_match_threshold})"
+                f"Semantic match: '{best.document_title}' "
+                f"(score={best.score:.3f}, threshold={settings.wiki_match_threshold})"
             )
-            if float(best.best_score) >= settings.wiki_match_threshold:
-                return {
-                    "document_id": best.document_id,
-                    "title": best.document_title,
-                    "match_score": float(best.best_score),
-                    "matched_by": "semantic",
-                }
+            return {
+                "document_id": best.document_id,
+                "title": best.document_title,
+                "match_score": best.score,
+                "matched_by": "semantic",
+            }
     except Exception as e:
         logger.warning(f"Semantic match failed, falling back to title search: {e}")
 
     # Secondary: exact-ish title match in the same collection
     try:
-        norm_new = _normalize_title(title)
         items = await outline.search_documents(title, limit=5)
         for item in items:
             doc = item.get("document", {})
             if doc.get("collectionId") != collection_id:
                 continue
-            norm_existing = _normalize_title(doc.get("title", ""))
-            if not norm_existing:
-                continue
-            if (
-                norm_existing == norm_new
-                or norm_existing in norm_new
-                or norm_new in norm_existing
-            ):
+            if _titles_match(doc.get("title", ""), title):
                 logger.info(f"Title match: '{doc.get('title')}' ({doc.get('id')})")
                 return {
                     "document_id": doc["id"],
@@ -208,7 +221,7 @@ async def _find_existing_page(
 async def _llm_merge(client: AsyncOpenAI, existing_text: str, new_content: str) -> str:
     """Merge existing page and new content into one document via LLM."""
     prompt = MERGE_TEMPLATE_PROMPT.format(
-        date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        date=_today(),
         existing=existing_text,
         new=new_content,
     )
@@ -230,21 +243,27 @@ async def _update_existing_page(
     match: dict,
     wiki_content: str,
 ) -> Optional[dict]:
-    """Merge new content into an existing page. Returns None if the Outline
-    update call fails (caller falls back to creating a new page)."""
+    """Merge new content into an existing page. Returns None if Outline
+    can't serve or update the matched page (caller falls back to create)."""
     document_id = match["document_id"]
-    existing = await outline.get_document(document_id)
+    logger.info(f"Updating existing page {document_id} (matched by {match.get('matched_by')})")
+    try:
+        existing = await outline.get_document(document_id)
+    except Exception as e:
+        # Stale match: chunks can outlive a deleted/archived Outline page
+        # until the next reindex. Fall back to creating a new page.
+        logger.warning(f"Matched document {document_id} not fetchable ({e}), falling back to create")
+        return None
     existing_text = existing.get("text", "")
 
     merged = None
     if len(existing_text) <= settings.wiki_merge_max_chars:
         try:
             candidate = await _llm_merge(llm_client, existing_text, wiki_content)
-            # Sanity check: a truncated/refused merge must not wipe the page
-            if candidate.strip() and len(candidate) >= 0.5 * len(existing_text):
+            if _merge_is_sane(candidate, existing_text):
                 merged = candidate
             else:
-                logger.warning("LLM merge output failed sanity check, using append mode")
+                logger.warning("LLM merge output failed structural check, using append mode")
         except Exception as e:
             logger.warning(f"LLM merge failed ({e}), using append mode")
     else:
@@ -259,8 +278,7 @@ async def _update_existing_page(
             doc = await outline.update_document(document_id, text=merged)
             merge_mode = "llm"
         else:
-            date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            addition = f"\n\n---\n\n## Update {date}\n\n{_strip_h1(wiki_content)}"
+            addition = f"\n\n---\n\n## Update {_today()}\n\n{_strip_h1(wiki_content)}"
             doc = await outline.update_document(document_id, text=addition, append=True)
             merge_mode = "append"
     except Exception as e:
@@ -296,8 +314,9 @@ async def generate_wiki_page(
         collection_name: Outline collection to create the page in.
 
     Returns:
-        dict with 'url', 'title', 'document_id', 'action' ("created"/"updated"),
-        'match_score' and 'merge_mode' (set when action == "updated").
+        dict with 'url', 'title', 'document_id'; on update also 'action',
+        'match_score' and 'merge_mode' (the API response model defaults
+        action to "created" otherwise).
     """
     client = AsyncOpenAI(
         base_url=settings.openai_api_base_url,
@@ -321,7 +340,11 @@ async def generate_wiki_page(
         max_tokens=4000,
     )
 
-    wiki_content = response.choices[0].message.content
+    wiki_content = response.choices[0].message.content or ""
+    if not wiki_content.strip():
+        raise RuntimeError(
+            "LLM returned empty wiki content (provider refusal or content filter?)"
+        )
     logger.info(f"LLM generated {len(wiki_content)} chars of wiki content")
 
     # Extract title from the generated content (first # heading)
@@ -358,13 +381,12 @@ async def generate_wiki_page(
     doc_url = outline.get_document_url(doc)
     logger.info(f"Created Outline page: {doc_url}")
 
+    # action/match_score/merge_mode fall back to the GenerateWikiResponse
+    # defaults ("created"/None/None)
     return {
         "url": doc_url,
         "title": title,
         "document_id": doc["id"],
         "collection_id": collection_id,
         "status": "draft",
-        "action": "created",
-        "match_score": None,
-        "merge_mode": None,
     }
